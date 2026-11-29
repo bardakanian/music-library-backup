@@ -497,6 +497,56 @@ def write_bytes(path, size, fill=b"a"):
     path.write_bytes(fill * size)
 
 
+class PruneReplacedTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.backups = self.root / "Library Backups"
+
+    def make(self, name, *files):
+        for relative in files:
+            write(self.backups / name / relative, "x")
+
+    def test_keeps_the_newest_replaced_folders(self):
+        self.make("2026-11-01 09.00.00", "Replaced/A/1.mp3")
+        self.make("2026-11-02 09.00.00", "Replaced/A/2.mp3")
+        self.make("2026-11-02 09.00.00 (2)", "Replaced/A/3.mp3")
+        self.make("2026-11-03 09.00.00", "Library.musiclibrary/x")
+
+        removed, errors = copy_core.prune_replaced(self.root, keep=2)
+
+        self.assertEqual((removed, errors), (1, []))
+        self.assertFalse((self.backups / "2026-11-01 09.00.00").exists())
+        self.assertTrue((self.backups / "2026-11-02 09.00.00" / "Replaced").is_dir())
+        self.assertTrue((self.backups / "2026-11-02 09.00.00 (2)" / "Replaced").is_dir())
+        self.assertTrue((self.backups / "2026-11-03 09.00.00").is_dir())
+
+    def test_keeps_the_rest_of_a_pruned_backup(self):
+        self.make("2026-11-01 09.00.00", "Replaced/1.mp3", "Playlists/Mix.m3u8")
+        self.make("2026-11-02 09.00.00", "Replaced/2.mp3")
+
+        copy_core.prune_replaced(self.root, keep=1)
+
+        old = self.backups / "2026-11-01 09.00.00"
+        self.assertFalse((old / "Replaced").exists())
+        self.assertTrue((old / "Playlists" / "Mix.m3u8").is_file())
+
+    def test_removes_read_only_files(self):
+        self.make("2026-11-01 09.00.00", "Replaced/1.mp3")
+        self.make("2026-11-02 09.00.00", "Replaced/2.mp3")
+        song = self.backups / "2026-11-01 09.00.00" / "Replaced" / "1.mp3"
+        os.chmod(song, 0o444)
+
+        removed, errors = copy_core.prune_replaced(self.root, keep=1)
+
+        self.assertEqual((removed, errors), (1, []))
+        self.assertFalse(song.exists())
+
+    def test_no_backups_folder(self):
+        self.assertEqual(copy_core.prune_replaced(self.root), (0, []))
+
+
 class SyncEditsTests(unittest.TestCase):
     """Songs edited in Apple Music change size and sometimes move folders."""
 
@@ -574,6 +624,32 @@ class SyncEditsTests(unittest.TestCase):
         again = self.run_worker()
         self.assertEqual((again["copied"], again["updated"], again["moved"]), (0, 0, 0))
         self.assertEqual(again["removed"], 1)
+
+    def test_sync_deletes_replaced_folders_older_than_the_latest_two(self):
+        backups = self.destination / "Library Backups"
+        write(backups / "2026-01-01 10.00.00" / "Replaced" / "a.mp3", "old")
+        write(backups / "2026-01-01 10.00.00" / "Playlists" / "Mix.m3u8", "#EXTM3U")
+        write(backups / "2026-02-01 10.00.00" / "Replaced" / "b.mp3", "old")
+        write(backups / "2026-03-01 10.00.00" / "Replaced" / "c.mp3", "old")
+
+        stats = self.run_worker()
+
+        self.assertEqual(stats["failed"], 0)
+        self.assertTrue(self.replaced(stats).is_dir())
+        self.assertTrue((backups / "2026-03-01 10.00.00" / "Replaced" / "c.mp3").is_file())
+        self.assertFalse((backups / "2026-02-01 10.00.00").exists())
+        self.assertFalse((backups / "2026-01-01 10.00.00" / "Replaced").exists())
+        self.assertTrue((backups / "2026-01-01 10.00.00" / "Playlists" / "Mix.m3u8").is_file())
+
+    def test_a_run_with_nothing_to_set_aside_deletes_nothing(self):
+        self.run_worker()
+        backups = self.destination / "Library Backups"
+        write(backups / "2025-01-01 10.00.00" / "Replaced" / "a.mp3", "old")
+        write(backups / "2025-02-01 10.00.00" / "Replaced" / "b.mp3", "old")
+
+        self.run_worker()
+
+        self.assertTrue((backups / "2025-01-01 10.00.00" / "Replaced").is_dir())
 
     def test_without_sync_nothing_is_replaced(self):
         stats = self.run_worker(sync=False)

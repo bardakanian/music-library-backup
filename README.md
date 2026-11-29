@@ -25,7 +25,9 @@ app imports the stick into your music folder and adds the playlists to MusicBee.
   on Windows.
 - **Sync edits**: when you edit a song in Apple Music, the new version replaces the
   old one on the drive, also when Apple Music moved it to a new Artist/Album folder.
-  Old versions are set aside in `Library Backups/<date>/Replaced/`, never deleted.
+  Old versions are set aside in `Library Backups/<date>/Replaced/`. Those from the
+  latest two syncs are kept so a bad edit can be undone; older `Replaced` folders are
+  deleted automatically (the database and playlists in those backups stay).
 - **Back up library database**: saves a copy of `Music Library.musiclibrary`
   (ratings, play counts, playlists) in a new dated folder under
   `Library Backups/` each run. Earlier copies are kept.

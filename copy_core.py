@@ -53,6 +53,8 @@ WINDOWS_MAX_PATH = 259
 BACKUPS_FOLDER = "Library Backups"
 PLAYLISTS_FOLDER = "Playlists"
 REPLACED_FOLDER = "Replaced"
+# Old versions are kept from this many of the latest syncs; older ones are deleted.
+KEEP_REPLACED = 2
 
 DEFAULT_MUSIC_FOLDER = Path.home() / "Music" / "Music"
 
@@ -792,6 +794,60 @@ def set_aside(destination_root, relative, folder):
 
         drop_appledouble(parent)
         parent = parent.parent
+
+
+def _force_remove(function, path, _error):
+    """rmtree error handler: clear read-only (Windows refuses) and retry."""
+    os.chmod(path, stat.S_IWRITE)
+    function(path)
+
+
+def prune_replaced(destination_root, keep=KEEP_REPLACED):
+    """Delete the Replaced folders of all but the newest keep backups.
+
+    Each sync sets old versions aside in its own dated backup; without
+    pruning they pile up run after run. The newest ones stay, so a bad edit
+    can still be undone. The rest of a backup (library database, playlists)
+    is never touched; a backup folder left empty is removed.
+    Returns (number of Replaced folders deleted, [(path, error)]).
+    """
+    backups = Path(destination_root) / BACKUPS_FOLDER
+
+    try:
+        folders = sorted(
+            (
+                entry for entry in backups.iterdir()
+                if entry.is_dir() and (entry / REPLACED_FOLDER).is_dir()
+            ),
+            key=lambda path: path.name,
+            reverse=True,
+        )
+    except OSError:
+        return 0, []
+
+    removed = 0
+    errors = []
+    handler = (
+        {"onexc": _force_remove} if sys.version_info >= (3, 12)
+        else {"onerror": _force_remove}
+    )
+
+    for folder in folders[keep:]:
+        replaced = folder / REPLACED_FOLDER
+
+        try:
+            shutil.rmtree(os_path(replaced), **handler)
+        except OSError as error:
+            errors.append((replaced, error))
+            continue
+
+        removed += 1
+        drop_appledouble(replaced)
+
+        if remove_empty_folder(folder):
+            drop_appledouble(folder)
+
+    return removed, errors
 
 
 def partial_path(destination):

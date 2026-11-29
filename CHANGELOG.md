@@ -2,6 +2,10 @@ Bump `VERSION` in `app_qt.py` and add an entry here with every change.
 
 # Changelog
 
+## 2.3.6 — 2026-11-29
+
+- **Sync edits** no longer leaves a new `Replaced` folder behind on every run. Old versions from the latest two syncs are kept so a bad edit can still be undone; older `Replaced` folders are deleted. The library database and playlists in those backups are left as they are, and a backup folder left empty is removed. Change `KEEP_REPLACED` in `copy_core.py` to keep more or fewer.
+
 ## 2.3.5 — 2026-11-24
 
 - Fix: installing the app no longer leaves a second copy of it behind in the project folder. The installer built the bundle in `build/` and then copied it into Applications, so every install produced an identical twin that duplicate scanners flagged. It now builds in a temporary folder that is discarded after installing. `--no-install` still writes to `build/` as before.

@@ -58,7 +58,7 @@ from copy_core import format_size
 APP_NAME = "Music Library Backup"
 
 # Bump with every change and add a matching entry to CHANGELOG.md.
-VERSION = "2.3.5"
+VERSION = "2.3.6"
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -552,7 +552,8 @@ class CopyWorker(QObject):
                 + ", " + plural(len(plan.duplicates), "leftover duplicate")
                 + ", " + f"{len(plan.removed):,}"
                 + " no longer in your library. Old versions go to "
-                + copy_core.BACKUPS_FOLDER + ", not deleted.",
+                + copy_core.BACKUPS_FOLDER + " (kept from the latest "
+                + str(copy_core.KEEP_REPLACED) + " syncs).",
             )
 
         # Edited songs are copied again after their old version is set aside.
@@ -639,7 +640,31 @@ class CopyWorker(QObject):
             self.stats["set_aside"] += 1
             remaining.append(item)
 
+        # Nothing could be moved: drop the empty folder so it doesn't push
+        # out a Replaced folder that holds something.
+        if copy_core.remove_empty_folder(folder):
+            copy_core.drop_appledouble(folder)
+
+        self.prune_old_replaced()
         return remaining
+
+    def prune_old_replaced(self):
+        """Delete Replaced folders older than the latest few syncs."""
+        removed, errors = copy_core.prune_replaced(self.destination)
+
+        if removed:
+            self.add_log(
+                "info",
+                "Deleted old versions from " + plural(removed, "earlier sync")
+                + " (the latest " + str(copy_core.KEEP_REPLACED) + " are kept).",
+            )
+
+        for path, error in errors:
+            self.add_log(
+                "error",
+                "Could not delete " + str(path) + " — "
+                + (getattr(error, "strerror", None) or str(error)),
+            )
 
     def describe_library_backup(self):
         if self.library is not None:
@@ -1324,6 +1349,7 @@ class MainWindow(QMainWindow):
             "When you edit a song in Apple Music, copy the new version and\n"
             "move the old one (or the copy left at its old folder) into\n"
             "Library Backups/<date>/Replaced instead of keeping both.\n"
+            "Old versions from the latest 2 syncs are kept; older ones are deleted.\n"
             "Songs no longer in your library are only listed."
         )
 
