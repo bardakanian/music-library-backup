@@ -5,6 +5,7 @@ import random
 import shutil
 import sys
 import tempfile
+import unicodedata
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -852,6 +853,31 @@ class SyncEditsTests(unittest.TestCase):
                 copy_core.delete_song(self.destination, Path("Old/Gone/07 Bye.mp3"))
 
         self.assertEqual(song.stat().st_mode, before)
+
+    def test_accented_names_are_deleted_in_the_form_they_were_saved(self):
+        # How macOS treats exFAT drives: names saved as NFC are listed as NFD
+        # and found either way, but only deleted as NFC.
+        unlink, rmdir, listed = os.unlink, os.rmdir, []
+
+        def only_nfc(remove):
+            def call(path, *args, **kwargs):
+                if str(path) != unicodedata.normalize("NFC", str(path)):
+                    listed.append(path)
+                    raise FileNotFoundError(errno.ENOENT, "No such file", str(path))
+                return remove(path, *args, **kwargs)
+            return call
+
+        folder = self.destination / "S\u00ec"
+        write(folder / "libert\u00e0.mp3", "x")
+
+        with mock.patch.object(copy_core.os, "unlink", only_nfc(unlink)), \
+                mock.patch.object(copy_core.os, "rmdir", only_nfc(rmdir)), \
+                mock.patch.object(copy_core.os.path, "lexists", lambda path: True):
+            copy_core.remove_entry(os.unlink, folder / "liberta\u0300.mp3")
+            copy_core.remove_entry(os.rmdir, self.destination / "Si\u0300")
+
+        self.assertEqual(len(listed), 2)
+        self.assertFalse(folder.exists())
 
     def test_old_folders_are_pruned_with_the_keep_options_off(self):
         backups = self.destination / "Library Backups"

@@ -175,6 +175,67 @@ def is_junk(name):
     return name in JUNK_NAMES or name.startswith(JUNK_PREFIXES)
 
 
+def remove_entry(remove, path):
+    """Run remove (os.unlink or os.rmdir) on path, in the form it was saved in.
+
+    macOS lists accented names on exFAT drives in one Unicode form, but only
+    deletes a file or folder by the form it was saved in. Everything else,
+    such as opening and renaming, accepts both.
+    """
+    path = Path(path)
+
+    try:
+        remove(os_path(path))
+        return
+    except FileNotFoundError:
+        if not os.path.lexists(os_path(path)):
+            raise
+
+        for form in ("NFC", "NFD"):
+            other = path.with_name(unicodedata.normalize(form, path.name))
+
+            if str(other) != str(path):
+                try:
+                    remove(os_path(other))
+                    return
+                except FileNotFoundError:
+                    pass
+
+        raise
+
+
+def force_remove(remove, path):
+    """remove_entry, also for read-only files, which Windows refuses."""
+    try:
+        remove_entry(remove, path)
+    except PermissionError:
+        mode = stat.S_IMODE(os.lstat(os_path(path)).st_mode)
+        os.chmod(os_path(path), mode | stat.S_IWRITE)
+
+        try:
+            remove_entry(remove, path)
+        except OSError:
+            os.chmod(os_path(path), mode)
+            raise
+
+
+def remove_tree(folder):
+    """Delete a folder and everything in it."""
+    for root_dir, dir_names, file_names in os.walk(os_path(folder), topdown=False):
+        for name in file_names + dir_names:
+            path = os.path.join(root_dir, name)
+            is_folder = name in dir_names and not os.path.islink(path)
+
+            try:
+                force_remove(os.rmdir if is_folder else os.unlink, path)
+            except FileNotFoundError:
+                # macOS deletes a "._" file along with the file it belongs to.
+                if os.path.lexists(path):
+                    raise
+
+    force_remove(os.rmdir, folder)
+
+
 def drop_appledouble(path):
     """Remove the "._" file macOS just made next to path, if any.
 
@@ -186,7 +247,7 @@ def drop_appledouble(path):
     path = Path(path)
 
     try:
-        os.unlink(os_path(path.with_name("._" + path.name)))
+        remove_entry(os.unlink, path.with_name("._" + path.name))
     except OSError:
         pass
 
@@ -840,12 +901,12 @@ def remove_empty_folder(folder):
 
     for name in names:
         try:
-            os.unlink(os.path.join(folder, name))
+            remove_entry(os.unlink, os.path.join(folder, name))
         except OSError:
             return False
 
     try:
-        os.rmdir(folder)
+        remove_entry(os.rmdir, folder)
     except OSError:
         return False
 
@@ -882,28 +943,9 @@ def remove_empty_parents(destination_root, parent):
 def delete_song(destination_root, relative):
     """Permanently delete destination_root/relative and any emptied folders."""
     path = destination_root / relative
-
-    try:
-        os.unlink(os_path(path))
-    except PermissionError:
-        # Windows refuses read-only files.
-        mode = stat.S_IMODE(os.lstat(os_path(path)).st_mode)
-        os.chmod(os_path(path), mode | stat.S_IWRITE)
-
-        try:
-            os.unlink(os_path(path))
-        except OSError:
-            os.chmod(os_path(path), mode)
-            raise
-
+    force_remove(os.unlink, path)
     drop_appledouble(path)
     remove_empty_parents(destination_root, path.parent)
-
-
-def _force_remove(function, path, _error):
-    """rmtree error handler: clear read-only (Windows refuses) and retry."""
-    os.chmod(path, stat.S_IWRITE)
-    function(path)
 
 
 def prune_replaced(destination_root, keep=KEEP_REPLACED, name=REPLACED_FOLDER):
@@ -933,16 +975,12 @@ def prune_replaced(destination_root, keep=KEEP_REPLACED, name=REPLACED_FOLDER):
 
     removed = 0
     errors = []
-    handler = (
-        {"onexc": _force_remove} if sys.version_info >= (3, 12)
-        else {"onerror": _force_remove}
-    )
 
     for folder in folders[keep:]:
         replaced = folder / name
 
         try:
-            shutil.rmtree(os_path(replaced), **handler)
+            remove_tree(replaced)
         except OSError as error:
             errors.append((replaced, error))
             continue
