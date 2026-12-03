@@ -6,6 +6,7 @@ Nothing here touches a GUI, so it can run on a worker thread and be tested direc
 import errno
 import hashlib
 import json
+import mmap
 import os
 import shutil
 import stat
@@ -598,6 +599,11 @@ MOVED_SIZE_TOLERANCE = 0.05
 MOVED_MIN_BYTES = 256 * 1024
 MAX_DUPLICATE_CHECKS = 2000
 
+# Where in an old copy to take samples of its audio, as parts of its size.
+# Tags and artwork sit at the start or end of a file.
+AUDIO_SAMPLES = (0.4, 0.6)
+AUDIO_SAMPLE_BYTES = 4096
+
 
 def track_number(name):
     """Leading track number of a file name such as "03 Song.m4a"."""
@@ -672,25 +678,67 @@ def same_song(old_path, old_size, item, require_title=False):
     return score
 
 
-def best_match(candidates, relative, size, require_title=False):
-    """Index and score of the candidate PlanItem most like this old copy."""
-    best = None
+def audio_samples(path, size):
+    """Short pieces from the middle of a song, or None if they say too little."""
+    samples = []
+
+    try:
+        with open(os_path(path), "rb") as file:
+            for part in AUDIO_SAMPLES:
+                file.seek(int(size * part))
+                samples.append(file.read(AUDIO_SAMPLE_BYTES))
+    except OSError:
+        return None
+
+    # Silence repeats a few bytes and would be found in other songs too.
+    if any(len(set(sample)) < 16 for sample in samples):
+        return None
+
+    return samples
+
+
+def has_audio(path, samples):
+    """Whether a song holds these samples, wherever its tags moved them."""
+    try:
+        with open(os_path(path), "rb") as file:
+            with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                return all(data.find(sample) >= 0 for sample in samples)
+    except (OSError, ValueError):
+        return False
+
+
+def best_match(candidates, destination, relative, size, require_title=False):
+    """Index of the candidate PlanItem this old copy is an earlier version of.
+
+    Names and sizes only narrow the candidates down; editing a song's details
+    leaves its audio as it was, so the audio decides.
+    """
+    scores = []
 
     for index, item in enumerate(candidates):
         score = same_song(relative, size, item, require_title)
 
-        if score >= 2 and (best is None or score > best[0]):
-            best = (score, index)
+        if score >= 2:
+            scores.append((-score, index))
 
-    return best
+    samples = audio_samples(destination / relative, size) if scores else None
+
+    if samples is None:
+        return None
+
+    for _score, index in sorted(scores):
+        if has_audio(candidates[index].source, samples):
+            return index
+
+    return None
 
 
 def find_moved_and_removed(plan, destination, should_cancel=None):
     """Find destination files that no longer belong to a source file.
 
     Each one that looks like a song now missing under a new path (same type,
-    nearly the same size, and the same title or track number) is paired
-    with it as a move; the rest are listed as removed from the library.
+    nearly the same size, the same title or track number, and the same audio)
+    is paired with it as a move; the rest are listed as removed from the library.
     """
     orphans = []
 
@@ -732,13 +780,16 @@ def find_moved_and_removed(plan, destination, should_cancel=None):
     unused = []
 
     for relative, size in orphans:
-        match = best_match(missing, relative, size)
+        if should_cancel is not None and should_cancel():
+            raise Cancelled()
+
+        match = best_match(missing, destination, relative, size)
 
         if match is None:
             unused.append((relative, size))
             continue
 
-        item = missing.pop(match[1])
+        item = missing.pop(match)
         item.replaces = relative
         plan.moved.append(item)
 
@@ -753,15 +804,20 @@ def find_moved_and_removed(plan, destination, should_cancel=None):
             by_type.setdefault(item.relative.suffix.lower(), []).append(item)
 
         for relative, size in unused:
+            if should_cancel is not None and should_cancel():
+                raise Cancelled()
+
             candidates = by_type.get(relative.suffix.lower(), [])
             # Many songs share a track number, so a leftover must also share
             # its title before it's treated as a duplicate.
-            match = best_match(candidates, relative, size, require_title=True)
+            match = best_match(
+                candidates, destination, relative, size, require_title=True
+            )
 
             if match is None:
                 left.append(relative)
             else:
-                plan.duplicates.append((relative, candidates[match[1]]))
+                plan.duplicates.append((relative, candidates[match]))
     else:
         left = [relative for relative, _size in unused]
 

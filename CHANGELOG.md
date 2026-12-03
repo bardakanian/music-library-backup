@@ -2,6 +2,10 @@ Bump `VERSION` in `app_qt.py` and add an entry here with every change.
 
 # Changelog
 
+## 2.5.2 — 2026-12-03
+
+- Fix: **Sync edits** could take a different song with a similar title and size for an old copy, set it aside, and delete it two syncs later. Old copies are now recognised by their audio, which stays the same when a song's details are edited.
+
 ## 2.5.1 — 2026-12-03
 
 Fixes for **Mirror deletions** and the two keep options:

@@ -1,6 +1,7 @@
 import errno
 import json
 import os
+import random
 import shutil
 import sys
 import tempfile
@@ -492,9 +493,12 @@ class FolderMismatchTests(unittest.TestCase):
         self.assertEqual(stats["copied"], 4)
 
 
-def write_bytes(path, size, fill=b"a"):
+def write_bytes(path, size, fill=b"a", audio=1):
+    """Write a pretend song: a byte of tags, then audio that's the same for
+    every file with the same audio number."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(fill * size)
+    block = random.Random(audio).randbytes(50_000)
+    path.write_bytes((fill + block * (size // len(block) + 1))[:size])
 
 
 class PruneReplacedTests(unittest.TestCase):
@@ -792,14 +796,32 @@ class SyncEditsTests(unittest.TestCase):
 
         self.assertEqual((stats["phase"], stats["mirrored"]), ("done", 30))
 
-    def test_same_title_by_another_artist_is_never_deleted(self):
+    def test_same_title_by_another_artist_is_not_a_duplicate(self):
         write_bytes(self.source / "Adele" / "25" / "02 Hello.mp3", 4_000_000)
         write_bytes(self.destination / "Adele" / "25" / "02 Hello.mp3", 4_000_000)
-        write_bytes(self.destination / "Lionel" / "Y" / "05 Hello.mp3", 4_050_000)
+        other = self.destination / "Lionel" / "Y" / "05 Hello.mp3"
+        write_bytes(other, 4_000_000, audio=2)
 
-        stats = self.mirror_all()
+        stats = self.run_worker(keep_edited=False)
 
-        self.assertTrue((self.replaced(stats) / "Lionel" / "Y" / "05 Hello.mp3").is_file())
+        self.assertEqual((stats["duplicates"], stats["removed"]), (0, 2))
+        self.assertTrue(other.is_file())
+
+    def test_new_song_with_the_same_track_number_is_not_a_move(self):
+        write_bytes(self.source / "New" / "N" / "09 Fresh.mp3", 4_000_000)
+        old = self.destination / "Gone" / "G" / "09 Bye.mp3"
+        write_bytes(old, 4_000_000, audio=2)
+
+        stats = self.run_worker()
+
+        self.assertEqual(stats["moved"], 1)  # only the fixture's own move
+        self.assertTrue(old.is_file())
+
+    def test_silence_is_not_taken_for_the_same_audio(self):
+        song = self.source / "Quiet.mp3"
+        song.write_bytes(b"\0" * 100_000)
+
+        self.assertIsNone(copy_core.audio_samples(song, 100_000))
 
     @unittest.skipIf(os.name == "nt", "Windows can't have these names")
     def test_skipped_songs_are_not_taken_for_removed(self):

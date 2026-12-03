@@ -28,8 +28,7 @@ app imports the stick into your music folder and adds the playlists to MusicBee.
   `Library Backups/<date>/Replaced/`. Those from the latest two syncs are kept so a bad
   edit can be undone; older `Replaced` folders are deleted automatically (the database
   and playlists in those backups stay). Off, each old version is deleted once its new
-  version is copied; copies left at another path are still set aside, since they're
-  matched by name and size.
+  version is copied; copies left at another path are still set aside.
 - **Mirror deletions** (off by default, needs Sync edits): takes out every song in the
   backup folder that isn't in your music folder, also ones you took off the Mac with
   Remove Download or put on the drive yourself. Other kinds of files are left alone, and

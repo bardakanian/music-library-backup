@@ -58,7 +58,7 @@ from copy_core import format_size
 APP_NAME = "Music Library Backup"
 
 # Bump with every change and add a matching entry to CHANGELOG.md.
-VERSION = "2.5.1"
+VERSION = "2.5.2"
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -715,8 +715,8 @@ class CopyWorker(QObject):
                 self.stats["set_aside"] += 1
 
         remaining = []
-        # Moved songs and duplicates are matched by name and size, which can
-        # be wrong, so those are always set aside and never deleted outright.
+        # Moved songs and duplicates are found by matching, so those are always
+        # set aside and never deleted outright.
         guessed = {item.replaces for item in plan.moved}
 
         for item in plan.items:
@@ -1555,7 +1555,7 @@ class MainWindow(QMainWindow):
             "On: old versions of edited songs go to Library Backups/<date>/Replaced.\n"
             "Those from the latest 2 syncs are kept.\n"
             "Off: each one is deleted once its new version is copied. Copies left\n"
-            "at another path are still set aside, as they're matched by name and size."
+            "at another path are still set aside."
         )
 
         self.mirror_box = QCheckBox("Mirror deletions")
