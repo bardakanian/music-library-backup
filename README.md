@@ -1,8 +1,7 @@
 # Music Library Backup
 
 Back up your Apple Music library to a USB stick or external drive, ready to use
-on a Windows PC with MusicBee or any other player, without ever overwriting or
-deleting what's already there.
+on a Windows PC with MusicBee or any other player.
 
 Music Library Backup compares your music folder with a backup folder, shows you
 exactly what's missing, and copies only those files. It can also save a dated copy
@@ -14,8 +13,8 @@ app imports the stick into your music folder and adds the playlists to MusicBee.
 
 ## Highlights
 
-- Adds only what's missing. Files already in the destination are never
-  overwritten, modified, or deleted.
+- Adds only what's missing. Files already in the destination are left alone, except
+  for the edits and deletions you choose to sync (see below).
 - **Use Apple Music Library** fills in Apple Music's media folder for you.
 - **Windows-safe names** (on by default): characters Windows and exFAT reject,
   such as `? : * " < > |`, become `_`; trailing dots and spaces and reserved names
@@ -25,9 +24,19 @@ app imports the stick into your music folder and adds the playlists to MusicBee.
   on Windows.
 - **Sync edits**: when you edit a song in Apple Music, the new version replaces the
   old one on the drive, also when Apple Music moved it to a new Artist/Album folder.
-  Old versions are set aside in `Library Backups/<date>/Replaced/`. Those from the
-  latest two syncs are kept so a bad edit can be undone; older `Replaced` folders are
-  deleted automatically (the database and playlists in those backups stay).
+- **Keep old versions** (on by default): old versions of edited songs are set aside in
+  `Library Backups/<date>/Replaced/`. Those from the latest two syncs are kept so a bad
+  edit can be undone; older `Replaced` folders are deleted automatically (the database
+  and playlists in those backups stay). Off, each old version is deleted once its new
+  version is copied; copies left at another path are still set aside, since they're
+  matched by name and size.
+- **Mirror deletions** (off by default, needs Sync edits): takes out every song in the
+  backup folder that isn't in your music folder, also ones you took off the Mac with
+  Remove Download or put on the drive yourself. Other kinds of files are left alone, and
+  the app asks first if it's a large part of the backup.
+- **Keep removed songs** (on by default): songs taken out by Mirror deletions go to
+  `Library Backups/<date>/Removed/`, kept from the latest two syncs. Off, they are
+  deleted from the drive, which can't be undone.
 - **Back up library database**: saves a copy of `Music Library.musiclibrary`
   (ratings, play counts, playlists) in a new dated folder under
   `Library Backups/` each run. Earlier copies are kept.

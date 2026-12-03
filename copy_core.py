@@ -53,8 +53,17 @@ WINDOWS_MAX_PATH = 259
 BACKUPS_FOLDER = "Library Backups"
 PLAYLISTS_FOLDER = "Playlists"
 REPLACED_FOLDER = "Replaced"
-# Old versions are kept from this many of the latest syncs; older ones are deleted.
+REMOVED_FOLDER = "Removed"
+# Old versions and removed songs are kept from this many of the latest syncs;
+# older ones are deleted.
 KEEP_REPLACED = 2
+
+# Only these count as songs removed from the library. The drive may also hold
+# photos, documents and videos that never came from it.
+SONG_TYPES = {
+    ".aac", ".aif", ".aifc", ".aiff", ".flac",
+    ".m4a", ".m4b", ".m4p", ".mp3", ".wav",
+}
 
 DEFAULT_MUSIC_FOLDER = Path.home() / "Music" / "Music"
 
@@ -146,6 +155,8 @@ class Plan:
     warnings: list = field(default_factory=list)
     # Keys of destination paths that belong to a source file.
     matched: set = field(default_factory=set)
+    # Keys of folders that are links in the source, so aren't looked into.
+    linked: set = field(default_factory=set)
     # With sync: [PlanItem] whose destination copy differs and is replaced,
     # [PlanItem] new paths matched to an old copy that moved, and
     # [Path] destination files no longer in the source.
@@ -410,6 +421,14 @@ def build_plan(
             (Path(error.filename or source), error.strerror or str(error))
         )
 
+    def skip(relative, reason):
+        # Still in the source, so a copy on the destination isn't an orphan.
+        plan.skipped.append((relative, reason))
+        plan.matched.add(name_key(relative))
+
+        if windows_safe:
+            plan.matched.add(name_key(windows_relative(relative)))
+
     def consider(source_path):
         nonlocal scanned
         scanned += 1
@@ -424,7 +443,7 @@ def build_plan(
             source_info = os.lstat(source_path)
         except OSError as error:
             if is_missing_error(error):
-                plan.skipped.append((relative, "no longer available"))
+                skip(relative, "no longer available")
             else:
                 plan.errors.append((relative, error.strerror or str(error)))
             return
@@ -433,10 +452,7 @@ def build_plan(
             key = name_key(target)
 
             if key in claimed:
-                plan.skipped.append((
-                    relative,
-                    "same name on Windows as " + str(claimed[key]),
-                ))
+                skip(relative, "same name on Windows as " + str(claimed[key]))
                 return
 
             claimed[key] = relative
@@ -467,13 +483,11 @@ def build_plan(
             try:
                 source_info = os.stat(source_path)
             except OSError:
-                plan.skipped.append((relative, "link to a missing file"))
+                skip(relative, "link to a missing file")
                 return
 
             if not stat.S_ISREG(source_info.st_mode):
-                plan.skipped.append(
-                    (relative, "link to a folder (exFAT can't store links)")
-                )
+                skip(relative, "link to a folder (exFAT can't store links)")
                 return
 
         if destination_info is not None:
@@ -491,9 +505,7 @@ def build_plan(
                     ))
                     plan.total_bytes += source_info.st_size
                 else:
-                    plan.skipped.append(
-                        (relative, "a different version is already there")
-                    )
+                    skip(relative, "a different version is already there")
             else:
                 plan.existing += 1
 
@@ -511,7 +523,7 @@ def build_plan(
             )
             plan.total_bytes += source_info.st_size
         else:
-            plan.skipped.append((relative, "special item"))
+            skip(relative, "special item")
             return
 
         plan.items.append(item)
@@ -546,7 +558,10 @@ def build_plan(
         # Old song versions a sync set aside stay on the stick; an import
         # would hand them to MusicBee as duplicates.
         if root_path.parent == source / BACKUPS_FOLDER:
-            dir_names[:] = [name for name in dir_names if name != REPLACED_FOLDER]
+            dir_names[:] = [
+                name for name in dir_names
+                if name not in (REPLACED_FOLDER, REMOVED_FOLDER)
+            ]
 
         for directory_name in dir_names:
             if is_junk(directory_name):
@@ -557,6 +572,9 @@ def build_plan(
 
             # Symlinked folders are copied as links, not followed.
             if os.path.islink(directory_path):
+                relative = directory_path.relative_to(source)
+                plan.linked.add(name_key(relative))
+                plan.linked.add(name_key(windows_relative(relative)))
                 consider(directory_path)
             else:
                 real_directories.append(directory_name)
@@ -685,7 +703,11 @@ def find_moved_and_removed(plan, destination, should_cancel=None):
         if root_path == destination:
             dir_names[:] = [n for n in dir_names if n != BACKUPS_FOLDER]
 
-        dir_names[:] = [n for n in dir_names if not is_junk(n)]
+        dir_names[:] = [
+            n for n in dir_names
+            if not is_junk(n)
+            and name_key((root_path / n).relative_to(destination)) not in plan.linked
+        ]
 
         for name in file_names:
             if is_junk(name):
@@ -743,7 +765,10 @@ def find_moved_and_removed(plan, destination, should_cancel=None):
     else:
         left = [relative for relative, _size in unused]
 
-    plan.removed = sorted(left, key=lambda path: str(path).lower())
+    plan.removed = sorted(
+        (path for path in left if path.suffix.lower() in SONG_TYPES),
+        key=lambda path: str(path).lower(),
+    )
 
 
 def remove_empty_folder(folder):
@@ -785,9 +810,11 @@ def set_aside(destination_root, relative, folder):
 
     os.rename(old, new)
     drop_appledouble(new)
+    remove_empty_parents(destination_root, old.parent)
 
-    parent = old.parent
 
+def remove_empty_parents(destination_root, parent):
+    """Remove parent and the folders above it, up to the root, while empty."""
     while parent != destination_root and destination_root in parent.parents:
         if not remove_empty_folder(parent):
             break
@@ -796,14 +823,37 @@ def set_aside(destination_root, relative, folder):
         parent = parent.parent
 
 
+def delete_song(destination_root, relative):
+    """Permanently delete destination_root/relative and any emptied folders."""
+    path = destination_root / relative
+
+    try:
+        os.unlink(os_path(path))
+    except PermissionError:
+        # Windows refuses read-only files.
+        mode = stat.S_IMODE(os.lstat(os_path(path)).st_mode)
+        os.chmod(os_path(path), mode | stat.S_IWRITE)
+
+        try:
+            os.unlink(os_path(path))
+        except OSError:
+            os.chmod(os_path(path), mode)
+            raise
+
+    drop_appledouble(path)
+    remove_empty_parents(destination_root, path.parent)
+
+
 def _force_remove(function, path, _error):
     """rmtree error handler: clear read-only (Windows refuses) and retry."""
     os.chmod(path, stat.S_IWRITE)
     function(path)
 
 
-def prune_replaced(destination_root, keep=KEEP_REPLACED):
+def prune_replaced(destination_root, keep=KEEP_REPLACED, name=REPLACED_FOLDER):
     """Delete the Replaced folders of all but the newest keep backups.
+
+    name picks the other kind of folder, REMOVED_FOLDER.
 
     Each sync sets old versions aside in its own dated backup; without
     pruning they pile up run after run. The newest ones stay, so a bad edit
@@ -817,7 +867,7 @@ def prune_replaced(destination_root, keep=KEEP_REPLACED):
         folders = sorted(
             (
                 entry for entry in backups.iterdir()
-                if entry.is_dir() and (entry / REPLACED_FOLDER).is_dir()
+                if entry.is_dir() and (entry / name).is_dir()
             ),
             key=lambda path: path.name,
             reverse=True,
@@ -833,7 +883,7 @@ def prune_replaced(destination_root, keep=KEEP_REPLACED):
     )
 
     for folder in folders[keep:]:
-        replaced = folder / REPLACED_FOLDER
+        replaced = folder / name
 
         try:
             shutil.rmtree(os_path(replaced), **handler)

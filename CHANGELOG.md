@@ -2,6 +2,34 @@ Bump `VERSION` in `app_qt.py` and add an entry here with every change.
 
 # Changelog
 
+## 2.5.1 — 2026-12-03
+
+Fixes for **Mirror deletions** and the two keep options:
+
+- Only songs are taken out of the backup. Photos, documents and videos on the drive are left alone.
+- The app asks first when more than a tenth of the backup would be taken out, in case the wrong music folder is chosen or the library is incomplete.
+- With **Keep old versions** off, copies matched only by name and size are set aside instead of deleted, since another artist's song can match.
+- Songs the scan skipped, and songs behind a linked folder, no longer count as removed from the library.
+- A song that can't be deleted keeps its permissions.
+- `Replaced` and `Removed` folders older than the latest two syncs are deleted also when the keep options are off.
+- Songs about to be deleted count as free space.
+- Preview says what will happen instead of what was done.
+
+## 2.5.0 — 2026-12-03
+
+- New **Keep old versions** option (on by default). Off, the old version of an edited song is deleted once its new version is copied, instead of going to `Library Backups/<date>/Replaced/`. If the new version can't be copied, the old one is kept.
+- New **Keep removed songs** option (on by default) for **Mirror deletions**. On, songs removed from your library go to `Library Backups/<date>/Removed/`, kept from the latest two syncs. Off, they are deleted from the drive.
+- The sync options have their own row in the window.
+
+## 2.4.1 — 2026-12-03
+
+- Fix: **Mirror deletions** deletes nothing when part of the music folder couldn't be read. Songs in an unreadable folder looked deleted and would have been erased from the backup.
+- **Cancel** now also stops deletions, and the scan summary says when songs will be deleted from the backup.
+
+## 2.4.0 — 2026-12-03
+
+- New **Mirror deletions** option (off by default, needs **Sync edits**). Songs you delete from your library are also deleted from the backup, and folders left empty are removed, so the backup matches your library. This can't be undone, so run **Preview** first: it lists the songs. Nothing is deleted if no song in your music folder matches the backup (wrong folder chosen).
+
 ## 2.3.6 — 2026-11-29
 
 - **Sync edits** no longer leaves a new `Replaced` folder behind on every run. Old versions from the latest two syncs are kept so a bad edit can still be undone; older `Replaced` folders are deleted. The library database and playlists in those backups are left as they are, and a backup folder left empty is removed. Change `KEEP_REPLACED` in `copy_core.py` to keep more or fewer.

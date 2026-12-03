@@ -58,7 +58,7 @@ from copy_core import format_size
 APP_NAME = "Music Library Backup"
 
 # Bump with every change and add a matching entry to CHANGELOG.md.
-VERSION = "2.3.6"
+VERSION = "2.5.1"
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -294,6 +294,11 @@ def plural(count, word):
     return f"{count:,} {word}" + ("" if count == 1 else "s")
 
 
+# Ask before taking out more songs than this, if they're also more than a
+# tenth of the backup: the music folder may be the wrong one or half empty.
+MANY_REMOVED = 5
+
+
 class CopyWorker(QObject):
     log = Signal(list)
     progress = Signal(dict)
@@ -309,6 +314,10 @@ class CopyWorker(QObject):
         export_playlists=False,
         check_folders=True,
         sync=False,
+        mirror=False,
+        keep_edited=True,
+        keep_removed=True,
+        removals_allowed=0,
     ):
         super().__init__()
         self.source = source
@@ -319,7 +328,16 @@ class CopyWorker(QObject):
         self.export_playlists = export_playlists
         self.check_folders = check_folders
         self.sync = sync
+        # Take songs deleted from the library out too; needs sync's scan.
+        self.mirror = mirror and sync
         self.snapshot = None
+        self.mirror_safe = True
+        self.keep_edited = keep_edited
+        self.keep_removed = keep_removed
+        # How many removals the user has already said yes to.
+        self.removals_allowed = removals_allowed
+        # Old versions to delete once their new version has been copied.
+        self.to_discard = set()
         self.cancel_requested = False
 
         self.pending_log = []
@@ -356,6 +374,8 @@ class CopyWorker(QObject):
             "removed": 0,
             "duplicates": 0,
             "set_aside": 0,
+            "discarded": 0,
+            "mirrored": 0,
         }
 
     def cancel(self):
@@ -436,6 +456,9 @@ class CopyWorker(QObject):
             if mismatch is not None and not self.preview:
                 stats["phase"] = "mismatch"
                 self.add_log("info", "Nothing was copied.")
+            elif not self.preview and self.many_removed(plan):
+                stats["phase"] = "confirm"
+                self.add_log("info", "Nothing was copied or removed yet.")
             elif self.preview:
                 for item in plan.items:
                     size = "link" if item.is_symlink else format_size(item.size)
@@ -448,7 +471,17 @@ class CopyWorker(QObject):
 
                 self.describe_library_backup()
             else:
-                self.copy_items(plan)
+                try:
+                    self.copy_items(plan)
+                finally:
+                    self.drop_empty_snapshot()
+
+                # Only after a sync that changed something, so that runs with
+                # nothing to do don't push out the latest old versions.
+                if not self.should_stop_copy() and (
+                    stats["set_aside"] or stats["discarded"] or stats["mirrored"]
+                ):
+                    self.prune_kept()
 
                 if not self.should_stop_copy() and (
                     self.library is not None or self.export_playlists
@@ -519,10 +552,16 @@ class CopyWorker(QObject):
         stats["duplicates"] = len(plan.duplicates)
         stats["to_copy"] += len(plan.changed)
 
+        # A song whose folder couldn't be read can pass for an old version.
+        if plan.errors:
+            self.keep_edited = True
+
+        fate = "set aside" if self.keep_edited else "deleted"
+
         for item in plan.changed:
             self.add_log(
                 "update",
-                str(item.target) + " — edited; new version copied, old one set aside",
+                str(item.target) + " — edited; old version will be " + fate,
             )
 
         for item in plan.moved:
@@ -535,14 +574,34 @@ class CopyWorker(QObject):
             self.add_log(
                 "update",
                 str(relative) + " — old copy of " + str(item.target)
-                + ", which is already there; set aside",
+                + ", which is already there; will be set aside",
+            )
+
+        # Songs in a folder that couldn't be read only look deleted.
+        self.mirror_safe = bool(plan.existing or plan.changed) and not plan.errors
+
+        if self.mirror and plan.errors:
+            self.add_log(
+                "warning",
+                "Some of your music couldn't be read, so no deletions were "
+                "mirrored.",
+            )
+        elif self.mirror and not self.mirror_safe:
+            self.add_log(
+                "warning",
+                "Nothing in your music folder matches the backup, so no "
+                "deletions were mirrored (is the right folder chosen?).",
             )
 
         for relative in plan.removed:
-            self.add_log(
-                "removed",
-                str(relative) + " — no longer in your music folder (left as is)",
-            )
+            if not self.mirroring(plan):
+                note = " — no longer in your music folder (left as is)"
+            elif self.keep_removed:
+                note = " — no longer in your music folder; will be set aside"
+            else:
+                note = " — no longer in your music folder; will be deleted from the backup"
+
+            self.add_log("removed", str(relative) + note)
 
         if plan.changed or plan.moved or plan.duplicates or plan.removed:
             self.add_log(
@@ -551,9 +610,15 @@ class CopyWorker(QObject):
                 + ", " + plural(len(plan.moved), "moved song")
                 + ", " + plural(len(plan.duplicates), "leftover duplicate")
                 + ", " + f"{len(plan.removed):,}"
-                + " no longer in your library. Old versions go to "
-                + copy_core.BACKUPS_FOLDER + " (kept from the latest "
-                + str(copy_core.KEEP_REPLACED) + " syncs).",
+                + " no longer in your library"
+                + ". " + self.describe_kept(plan),
+            )
+
+        if self.many_removed(plan):
+            self.add_log(
+                "warning",
+                plural(len(plan.removed), "song") + " would be taken out, a large "
+                "part of this backup. Back Up asks before doing that.",
             )
 
         # Edited songs are copied again after their old version is set aside.
@@ -561,6 +626,51 @@ class CopyWorker(QObject):
             plan.items + plan.changed,
             key=lambda item: str(item.relative).lower(),
         )
+
+    def describe_kept(self, plan):
+        """What happens to old versions and removed songs, for the log."""
+        kept = (
+            " in " + copy_core.BACKUPS_FOLDER + " from the latest "
+            + str(copy_core.KEEP_REPLACED) + " syncs."
+        )
+        text = "Old versions of edited songs are " + (
+            "kept" + kept if self.keep_edited else "deleted."
+        )
+
+        if not self.mirroring(plan):
+            return text + " Removed songs are left as is."
+
+        return text + " Removed songs are " + (
+            "kept" + kept if self.keep_removed else "deleted."
+        )
+
+    def drop_empty_snapshot(self):
+        """Remove this run's dated folder if nothing was kept in it."""
+        if self.snapshot is None:
+            return
+
+        for folder in (
+            self.snapshot / copy_core.REPLACED_FOLDER,
+            self.snapshot / copy_core.REMOVED_FOLDER,
+            self.snapshot,
+        ):
+            if copy_core.remove_empty_folder(folder):
+                copy_core.drop_appledouble(folder)
+
+                if folder == self.snapshot:
+                    self.snapshot = None
+                    self.stats["snapshot"] = ""
+
+    def make_kept_folder(self, name):
+        folder = self.get_snapshot() / name
+
+        try:
+            folder.mkdir()
+            copy_core.drop_appledouble(folder)
+        except FileExistsError:
+            pass
+
+        return folder
 
     def get_snapshot(self):
         """This run's dated folder in Library Backups, made on first use."""
@@ -589,13 +699,7 @@ class CopyWorker(QObject):
         ):
             return plan.items
 
-        folder = self.get_snapshot() / copy_core.REPLACED_FOLDER
-
-        try:
-            folder.mkdir()
-            copy_core.drop_appledouble(folder)
-        except FileExistsError:
-            pass
+        folder = self.make_kept_folder(copy_core.REPLACED_FOLDER)
 
         for relative, item in plan.duplicates:
             try:
@@ -604,13 +708,16 @@ class CopyWorker(QObject):
                 self.stats["failed"] += 1
                 self.add_log(
                     "error",
-                    "Could not set aside " + str(relative) + " — "
+                    "Could not remove " + str(relative) + " — "
                     + (getattr(error, "strerror", None) or str(error)),
                 )
             else:
                 self.stats["set_aside"] += 1
 
         remaining = []
+        # Moved songs and duplicates are matched by name and size, which can
+        # be wrong, so those are always set aside and never deleted outright.
+        guessed = {item.replaces for item in plan.moved}
 
         for item in plan.items:
             if item.replaces is None:
@@ -640,31 +747,101 @@ class CopyWorker(QObject):
             self.stats["set_aside"] += 1
             remaining.append(item)
 
+            if not self.keep_edited and item.replaces not in guessed:
+                self.to_discard.add(item.replaces)
+
         # Nothing could be moved: drop the empty folder so it doesn't push
         # out a Replaced folder that holds something.
         if copy_core.remove_empty_folder(folder):
             copy_core.drop_appledouble(folder)
 
-        self.prune_old_replaced()
         return remaining
 
-    def prune_old_replaced(self):
-        """Delete Replaced folders older than the latest few syncs."""
-        removed, errors = copy_core.prune_replaced(self.destination)
+    def discard_old_version(self, item):
+        """Delete an old version, now that the new one is on the drive."""
+        folder = self.snapshot / copy_core.REPLACED_FOLDER
 
-        if removed:
-            self.add_log(
-                "info",
-                "Deleted old versions from " + plural(removed, "earlier sync")
-                + " (the latest " + str(copy_core.KEEP_REPLACED) + " are kept).",
-            )
-
-        for path, error in errors:
+        try:
+            copy_core.delete_song(folder, item.replaces)
+        except (copy_core.DestinationGone, OSError) as error:
             self.add_log(
                 "error",
-                "Could not delete " + str(path) + " — "
+                "Could not delete the old version of " + str(item.target) + " — "
                 + (getattr(error, "strerror", None) or str(error)),
             )
+        else:
+            self.stats["set_aside"] -= 1
+            self.stats["discarded"] += 1
+
+    def mirroring(self, plan):
+        return (
+            self.mirror
+            and bool(plan.removed)
+            and self.mirror_safe
+        )
+
+    def many_removed(self, plan):
+        """Whether to ask before taking this many songs out of the backup."""
+        count = len(plan.removed)
+        return (
+            self.mirroring(plan)
+            and count > max(MANY_REMOVED, self.removals_allowed)
+            and count * 10 > count + len(plan.matched)
+        )
+
+    def mirror_removed(self, plan):
+        """Set aside or delete songs that are no longer in the library."""
+        folder = None
+
+        if self.keep_removed:
+            folder = self.make_kept_folder(copy_core.REMOVED_FOLDER)
+
+        for relative in plan.removed:
+            if self.is_cancelled():
+                raise copy_core.Cancelled()
+
+            # Apple Music may have put it back since the scan.
+            if os.path.lexists(self.source / relative):
+                continue
+
+            try:
+                if folder is not None:
+                    copy_core.set_aside(self.destination, relative, folder)
+                else:
+                    copy_core.delete_song(self.destination, relative)
+            except (copy_core.DestinationGone, OSError) as error:
+                self.stats["failed"] += 1
+                self.add_log(
+                    "error",
+                    "Could not remove " + str(relative) + " — "
+                    + (getattr(error, "strerror", None) or str(error)),
+                )
+            else:
+                self.stats["mirrored"] += 1
+
+        if folder is not None:
+            if copy_core.remove_empty_folder(folder):
+                copy_core.drop_appledouble(folder)
+
+    def prune_kept(self):
+        """Delete Replaced and Removed folders older than the latest syncs."""
+        for name in (copy_core.REPLACED_FOLDER, copy_core.REMOVED_FOLDER):
+            removed, errors = copy_core.prune_replaced(self.destination, name=name)
+
+            if removed:
+                self.add_log(
+                    "info",
+                    "Deleted the " + name + " folder of "
+                    + plural(removed, "earlier sync")
+                    + " (the latest " + str(copy_core.KEEP_REPLACED) + " are kept).",
+                )
+
+            for path, error in errors:
+                self.add_log(
+                    "error",
+                    "Could not delete " + str(path) + " — "
+                    + (getattr(error, "strerror", None) or str(error)),
+                )
 
     def describe_library_backup(self):
         if self.library is not None:
@@ -808,6 +985,16 @@ class CopyWorker(QObject):
 
         free = copy_core.free_space(self.destination)
 
+        # Songs deleted for good make room before anything is copied.
+        if free is not None and self.mirroring(plan) and not self.keep_removed:
+            for relative in plan.removed:
+                try:
+                    free += os.lstat(
+                        copy_core.os_path(self.destination / relative)
+                    ).st_size
+                except OSError:
+                    pass
+
         if free is not None and plan.total_bytes > free:
             self.stop(
                 "Not enough space on the destination drive: needs "
@@ -818,7 +1005,7 @@ class CopyWorker(QObject):
             )
             return
 
-        if not plan.items and not plan.duplicates:
+        if not plan.items and not plan.duplicates and not self.mirroring(plan):
             return
 
         if not self.destination.exists():
@@ -828,6 +1015,9 @@ class CopyWorker(QObject):
 
         if self.sync:
             plan.items = self.set_aside_old_versions(plan)
+
+            if self.mirroring(plan):
+                self.mirror_removed(plan)
 
         if not plan.items:
             return
@@ -959,6 +1149,9 @@ class CopyWorker(QObject):
             stats["copied"] += 1
             stats["copied_bytes"] += item.size
             self.add_log("copied", str(item.target))
+
+            if item.replaces in self.to_discard:
+                self.discard_old_version(item)
         else:
             stats["existing"] += 1
 
@@ -1211,13 +1404,14 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(APP_NAME + " " + VERSION)
         self.resize(880, 780)
-        self.setMinimumSize(760, 640)
+        self.setMinimumSize(780, 700)
 
         self.thread = None
         self.worker = None
         self.log_entries = []
         self.eject_process = None
         self.pending_mismatch = None
+        self.pending_removals = 0
 
         # Windows can only import; a Mac can do both.
         self.mode = MODE_IMPORT if IS_WINDOWS else MODE_BACKUP
@@ -1329,8 +1523,14 @@ class MainWindow(QMainWindow):
         return row
 
     def build_options(self):
+        rows = QVBoxLayout()
+        rows.setSpacing(10)
         row = QHBoxLayout()
         row.setSpacing(18)
+        sync_row = QHBoxLayout()
+        sync_row.setSpacing(18)
+        rows.addLayout(row)
+        rows.addLayout(sync_row)
 
         self.windows_box = QCheckBox("Windows-safe names")
         self.windows_box.setToolTip(
@@ -1346,11 +1546,30 @@ class MainWindow(QMainWindow):
 
         self.sync_box = QCheckBox("Sync edits")
         self.sync_box.setToolTip(
-            "When you edit a song in Apple Music, copy the new version and\n"
-            "move the old one (or the copy left at its old folder) into\n"
-            "Library Backups/<date>/Replaced instead of keeping both.\n"
-            "Old versions from the latest 2 syncs are kept; older ones are deleted.\n"
-            "Songs no longer in your library are only listed."
+            "When you edit a song in Apple Music, copy the new version in place\n"
+            "of the old one, also when the song moved to another folder."
+        )
+
+        self.keep_edited_box = QCheckBox("Keep old versions")
+        self.keep_edited_box.setToolTip(
+            "On: old versions of edited songs go to Library Backups/<date>/Replaced.\n"
+            "Those from the latest 2 syncs are kept.\n"
+            "Off: each one is deleted once its new version is copied. Copies left\n"
+            "at another path are still set aside, as they're matched by name and size."
+        )
+
+        self.mirror_box = QCheckBox("Mirror deletions")
+        self.mirror_box.setToolTip(
+            "Takes out every song in the backup folder that isn't in your music\n"
+            "folder, also ones you took off this Mac with Remove Download or put\n"
+            "there yourself. Other kinds of files are left alone. Needs Sync edits."
+        )
+
+        self.keep_removed_box = QCheckBox("Keep removed songs")
+        self.keep_removed_box.setToolTip(
+            "On: removed songs go to Library Backups/<date>/Removed.\n"
+            "Those from the latest 2 syncs are kept.\n"
+            "Off: they are deleted from the drive. This can't be undone."
         )
 
         self.playlists_box = QCheckBox("Export playlists (.m3u8)")
@@ -1370,11 +1589,23 @@ class MainWindow(QMainWindow):
             self.database_box,
             self.playlists_box,
             self.musicbee_box,
-            self.sync_box,
         ):
             box.setChecked(True)
             box.toggled.connect(lambda _checked: self.save_settings())
             row.addWidget(box)
+
+        for box in (
+            self.sync_box,
+            self.keep_edited_box,
+            self.mirror_box,
+            self.keep_removed_box,
+        ):
+            box.setChecked(box is not self.mirror_box)
+            box.toggled.connect(lambda _checked: self.save_settings())
+            box.toggled.connect(lambda _checked: self.update_sync_boxes())
+            sync_row.addWidget(box)
+
+        sync_row.addStretch(1)
 
         row.addStretch(1)
 
@@ -1393,7 +1624,7 @@ class MainWindow(QMainWindow):
         self.detect_button.clicked.connect(self.find_stick)
         row.addWidget(self.detect_button)
 
-        return row
+        return rows
 
     def build_actions(self):
         row = QHBoxLayout()
@@ -1573,8 +1804,8 @@ class MainWindow(QMainWindow):
             )
             self.subtitle.setText(
                 "Copies your Apple Music library to a USB stick or backup "
-                "drive. It adds what's missing; old versions of edited songs "
-                "are set aside, never deleted."
+                "drive. It adds what's missing and, if you choose, follows "
+                "your edits and deletions."
             )
             self.start_button.setText("Back Up")
             self.hint.setText("Tip: Preview shows what's missing without copying.")
@@ -1605,6 +1836,9 @@ class MainWindow(QMainWindow):
         for widget in (
             self.windows_box,
             self.sync_box,
+            self.keep_edited_box,
+            self.mirror_box,
+            self.keep_removed_box,
             self.database_box,
             self.playlists_box,
             self.music_button,
@@ -1727,6 +1961,13 @@ class MainWindow(QMainWindow):
         self.show_idle()
         self.update_options()
 
+    def update_sync_boxes(self, running=False):
+        """Grey out the options that depend on one that's off."""
+        sync = self.sync_box.isChecked() and not running
+        self.keep_edited_box.setEnabled(sync)
+        self.mirror_box.setEnabled(sync)
+        self.keep_removed_box.setEnabled(sync and self.mirror_box.isChecked())
+
     def update_options(self):
         if self.mode == MODE_IMPORT:
             self.eject_button.hide()
@@ -1740,6 +1981,7 @@ class MainWindow(QMainWindow):
             self.database_box.setText("Back up library database")
 
         self.database_box.setEnabled(library is not None and self.thread is None)
+        self.update_sync_boxes(self.thread is not None)
 
         volume = copy_core.volume_of(self.destination_field.text() or "/")
         self.eject_button.setVisible(volume is not None and self.thread is None)
@@ -1839,6 +2081,9 @@ class MainWindow(QMainWindow):
         return {
             "windows_safe": self.windows_box,
             "sync_edits": self.sync_box,
+            "keep_old_versions": self.keep_edited_box,
+            "mirror_deletions": self.mirror_box,
+            "keep_removed_songs": self.keep_removed_box,
             "back_up_database": self.database_box,
             "export_playlists": self.playlists_box,
             "add_to_musicbee": self.musicbee_box,
@@ -1974,11 +2219,13 @@ class MainWindow(QMainWindow):
         ):
             box.setEnabled(not running)
 
+        self.update_sync_boxes(running)
+
         if running:
             self.database_box.setEnabled(False)
             self.eject_button.hide()
 
-    def start(self, preview, check_folders=True):
+    def start(self, preview, check_folders=True, mirror=True, removals_allowed=0):
         if self.thread is not None:
             return
 
@@ -2031,6 +2278,10 @@ class MainWindow(QMainWindow):
             # Sync only on the backup drive: a computer's own music folder
             # may hold songs that never came from the stick.
             sync=not importing and self.sync_box.isChecked() and check_folders,
+            mirror=mirror and self.mirror_box.isChecked(),
+            keep_edited=self.keep_edited_box.isChecked(),
+            keep_removed=self.keep_removed_box.isChecked(),
+            removals_allowed=removals_allowed,
         )
         self.worker.moveToThread(self.thread)
 
@@ -2122,6 +2373,13 @@ class MainWindow(QMainWindow):
             title = "Check your folders"
             detail = "Nothing was copied. " + stats["mismatch"]["message"]
             self.pending_mismatch = stats["mismatch"]
+        elif stats["phase"] == "confirm":
+            title = "Check the removed songs"
+            detail = (
+                "Nothing was changed yet. " + plural(stats["removed"], "song")
+                + " in the backup would be taken out."
+            )
+            self.pending_removals = stats["removed"]
         elif stats["phase"] == "stopped":
             title = "Stopped"
             detail = stats["message"]
@@ -2173,6 +2431,21 @@ class MainWindow(QMainWindow):
                 detail += (
                     " · " + plural(stats["set_aside"], "old version")
                     + " set aside"
+                )
+
+            if stats["discarded"]:
+                detail += (
+                    " · " + plural(stats["discarded"], "old version")
+                    + " deleted"
+                )
+
+            if stats["mirrored"]:
+                detail += (
+                    " · " + plural(stats["mirrored"], "removed song")
+                    + (
+                        " set aside" if self.keep_removed_box.isChecked()
+                        else " deleted"
+                    )
                 )
 
             if stats["snapshot"]:
@@ -2284,6 +2557,38 @@ class MainWindow(QMainWindow):
             mismatch = self.pending_mismatch
             self.pending_mismatch = None
             QTimer.singleShot(0, lambda: self.ask_about_mismatch(mismatch))
+        elif self.pending_removals:
+            count = self.pending_removals
+            self.pending_removals = 0
+            QTimer.singleShot(0, lambda: self.ask_about_removals(count))
+
+    def ask_about_removals(self, count):
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Remove Songs From the Backup?")
+        box.setText(
+            plural(count, "song") + " in the backup "
+            + ("isn't" if count == 1 else "aren't") + " in your music folder."
+        )
+        box.setInformativeText(
+            "That's a large part of the backup. Check that the right music "
+            "folder is chosen and that your library is complete.\n\n"
+            + (
+                "The songs would be moved to Library Backups."
+                if self.keep_removed_box.isChecked()
+                else "The songs would be deleted for good."
+            )
+        )
+        remove_button = box.addButton("Back Up and Remove", QMessageBox.DestructiveRole)
+        keep_button = box.addButton("Back Up Only", QMessageBox.AcceptRole)
+        cancel_button = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(cancel_button)
+        box.exec()
+
+        if box.clickedButton() is remove_button:
+            self.start(preview=False, removals_allowed=count)
+        elif box.clickedButton() is keep_button:
+            self.start(preview=False, mirror=False)
 
     def ask_about_mismatch(self, mismatch):
         importing = self.mode == MODE_IMPORT

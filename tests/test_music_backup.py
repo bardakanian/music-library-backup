@@ -580,10 +580,10 @@ class SyncEditsTests(unittest.TestCase):
         # A brand new song of a similar size must not steal a match.
         write_bytes(self.source / "New" / "Single" / "05 Fresh.m4a", 1_002_000)
 
-    def run_worker(self, preview=False, sync=True):
+    def run_worker(self, preview=False, sync=True, mirror=False, **keep):
         worker = app_qt.CopyWorker(
             self.source, self.destination, preview,
-            windows_safe=True, sync=sync,
+            windows_safe=True, sync=sync, mirror=mirror, **keep,
         )
         results = []
         worker.finished.connect(results.append)
@@ -650,6 +650,205 @@ class SyncEditsTests(unittest.TestCase):
         self.run_worker()
 
         self.assertTrue((backups / "2025-01-01 10.00.00" / "Replaced").is_dir())
+
+    def test_mirror_deletions_keeps_the_song_in_removed(self):
+        backups = self.destination / "Library Backups"
+        write(backups / "2026-01-01 10.00.00" / "Removed" / "a.mp3", "old")
+        write(backups / "2026-02-01 10.00.00" / "Removed" / "b.mp3", "old")
+
+        stats = self.run_worker(mirror=True)
+
+        self.assertEqual((stats["failed"], stats["mirrored"]), (0, 1))
+        self.assertFalse((self.destination / "Old").exists())
+        removed = Path(stats["snapshot"]) / "Removed"
+        self.assertTrue((removed / "Old" / "Gone" / "07 Bye.mp3").is_file())
+        self.assertTrue((backups / "2026-02-01 10.00.00" / "Removed").is_dir())
+        self.assertFalse((backups / "2026-01-01 10.00.00").exists())
+
+        plan = copy_core.build_plan(self.destination, self.destination.parent / "pc")
+        self.assertFalse(any("Removed" in i.relative.parts for i in plan.items))
+
+    def test_without_keeping_only_guessed_matches_are_set_aside(self):
+        stats = self.run_worker(mirror=True, keep_edited=False, keep_removed=False)
+
+        self.assertEqual((stats["failed"], stats["copied"]), (0, 3))
+        self.assertEqual((stats["set_aside"], stats["discarded"]), (1, 1))
+        self.assertEqual(stats["mirrored"], 1)
+        edited = self.destination / "Band" / "Album" / "02 Edited.mp3"
+        self.assertEqual(edited.read_bytes()[:1], b"n")
+        kept = [p.name for p in Path(stats["snapshot"]).rglob("*") if p.is_file()]
+        self.assertEqual(kept, ["01 Track 1.mp3"])
+
+    def test_no_backup_folder_is_left_when_nothing_is_kept(self):
+        shutil.rmtree(self.destination / "Unknown Artist")
+
+        stats = self.run_worker(mirror=True, keep_edited=False, keep_removed=False)
+
+        self.assertEqual((stats["discarded"], stats["snapshot"]), (1, ""))
+        self.assertEqual(list((self.destination / "Library Backups").glob("*")), [])
+
+    def test_an_old_version_is_kept_when_its_new_one_fails_to_copy(self):
+        copy_item = copy_core.copy_item
+
+        def fail_edited(item, *args):
+            if item.target.name == "02 Edited.mp3":
+                raise OSError(errno.EIO, "Input/output error")
+            return copy_item(item, *args)
+
+        with mock.patch.object(copy_core, "copy_item", fail_edited):
+            stats = self.run_worker(keep_edited=False)
+
+        self.assertEqual((stats["set_aside"], stats["discarded"]), (2, 0))
+        old = self.replaced(stats) / "Band" / "Album" / "02 Edited.mp3"
+        self.assertEqual(old.read_bytes()[:1], b"o")
+
+    def test_mirror_deletions_deletes_the_song(self):
+        stats = self.run_worker(mirror=True, keep_removed=False)
+
+        self.assertEqual(stats["failed"], 0)
+        self.assertEqual(stats["mirrored"], 1)
+        self.assertFalse((self.destination / "Old").exists())
+        self.assertFalse(any(Path(stats["snapshot"]).rglob("07 Bye.mp3")))
+        self.assertTrue((self.destination / "Band" / "Album" / "01 Same.mp3").is_file())
+
+    def test_mirror_deletions_removes_a_read_only_song(self):
+        song = self.destination / "Old" / "Gone" / "07 Bye.mp3"
+        os.chmod(song, 0o444)
+
+        stats = self.run_worker(mirror=True, keep_removed=False)
+
+        self.assertEqual(stats["mirrored"], 1)
+        self.assertFalse(song.exists())
+
+    def test_mirror_deletions_preview_changes_nothing(self):
+        stats = self.run_worker(preview=True, mirror=True)
+
+        self.assertEqual(stats["mirrored"], 0)
+        self.assertTrue((self.destination / "Old" / "Gone" / "07 Bye.mp3").is_file())
+
+    def test_mirror_deletions_needs_sync(self):
+        stats = self.run_worker(sync=False, mirror=True)
+
+        self.assertEqual(stats["mirrored"], 0)
+        self.assertTrue((self.destination / "Old" / "Gone" / "07 Bye.mp3").is_file())
+
+    def test_mirror_deletions_off_leaves_the_song(self):
+        stats = self.run_worker()
+
+        self.assertEqual(stats["mirrored"], 0)
+        self.assertTrue((self.destination / "Old" / "Gone" / "07 Bye.mp3").is_file())
+
+    def test_mirror_deletions_does_nothing_when_no_song_matches(self):
+        for path in self.source.rglob("*"):
+            if path.is_file():
+                path.unlink()
+        write_bytes(self.source / "Other" / "x.mp3", 100)
+
+        stats = self.run_worker(mirror=True)
+
+        self.assertEqual(stats["mirrored"], 0)
+        self.assertTrue((self.destination / "Old" / "Gone" / "07 Bye.mp3").is_file())
+
+    def test_mirror_deletions_does_nothing_after_a_scan_error(self):
+        build_plan = copy_core.build_plan
+
+        def unreadable(*args):
+            plan = build_plan(*args)
+            plan.errors.append((self.source / "Old", "Permission denied"))
+            return plan
+
+        with mock.patch.object(copy_core, "build_plan", unreadable):
+            stats = self.run_worker(mirror=True)
+
+        self.assertEqual(stats["mirrored"], 0)
+        self.assertTrue((self.destination / "Old" / "Gone" / "07 Bye.mp3").is_file())
+
+    def mirror_all(self):
+        return self.run_worker(mirror=True, keep_edited=False, keep_removed=False)
+
+    def test_mirror_deletions_leaves_other_kinds_of_files(self):
+        write(self.destination / "Photos" / "trip.jpg", "x")
+        write(self.destination / "taxes.pdf", "x")
+
+        self.mirror_all()
+
+        self.assertTrue((self.destination / "Photos" / "trip.jpg").is_file())
+        self.assertTrue((self.destination / "taxes.pdf").is_file())
+
+    def test_asks_before_taking_out_a_large_part_of_the_backup(self):
+        songs = [self.destination / "Rock" / f"{n:02} Song.flac" for n in range(1, 30)]
+
+        for song in songs:
+            write(song, "x")
+
+        stats = self.mirror_all()
+
+        self.assertEqual((stats["phase"], stats["copied"]), ("confirm", 0))
+        self.assertTrue(all(song.is_file() for song in songs))
+
+        stats = self.run_worker(
+            mirror=True, keep_removed=False, removals_allowed=stats["removed"]
+        )
+
+        self.assertEqual((stats["phase"], stats["mirrored"]), ("done", 30))
+
+    def test_same_title_by_another_artist_is_never_deleted(self):
+        write_bytes(self.source / "Adele" / "25" / "02 Hello.mp3", 4_000_000)
+        write_bytes(self.destination / "Adele" / "25" / "02 Hello.mp3", 4_000_000)
+        write_bytes(self.destination / "Lionel" / "Y" / "05 Hello.mp3", 4_050_000)
+
+        stats = self.mirror_all()
+
+        self.assertTrue((self.replaced(stats) / "Lionel" / "Y" / "05 Hello.mp3").is_file())
+
+    @unittest.skipIf(os.name == "nt", "Windows can't have these names")
+    def test_skipped_songs_are_not_taken_for_removed(self):
+        for name in ("01 A?.mp3", "01 A*.mp3"):
+            write(self.source / "Q" / name, "x")
+            write(self.destination / "Q" / name, "x")
+
+        self.mirror_all()
+
+        self.assertEqual(len(list((self.destination / "Q").iterdir())), 2)
+
+    @unittest.skipIf(os.name == "nt", "Links need an administrator on Windows")
+    def test_songs_behind_a_linked_folder_are_not_removed(self):
+        write(self.source.parent / "other disk" / "01 L.mp3", "x")
+        os.symlink(self.source.parent / "other disk", self.source / "Linked")
+        write(self.destination / "Linked" / "01 L.mp3", "x")
+
+        self.mirror_all()
+
+        self.assertTrue((self.destination / "Linked" / "01 L.mp3").is_file())
+
+    def test_a_failed_delete_leaves_the_song_readable(self):
+        song = self.destination / "Old" / "Gone" / "07 Bye.mp3"
+        before = song.stat().st_mode
+
+        with mock.patch.object(copy_core.os, "unlink", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                copy_core.delete_song(self.destination, Path("Old/Gone/07 Bye.mp3"))
+
+        self.assertEqual(song.stat().st_mode, before)
+
+    def test_old_folders_are_pruned_with_the_keep_options_off(self):
+        backups = self.destination / "Library Backups"
+
+        for month in range(1, 6):
+            for name in ("Replaced", "Removed"):
+                write(backups / f"2026-0{month}-01 10.00.00" / name / "a.mp3", "old")
+
+        self.mirror_all()
+
+        self.assertEqual(len(list(backups.glob("*/Replaced"))), 2)
+        self.assertEqual(len(list(backups.glob("*/Removed"))), 2)
+
+    def test_deleted_songs_count_as_free_space(self):
+        needed = 600_400 + 1_004_000 + 1_002_000
+
+        with mock.patch.object(copy_core, "free_space", return_value=needed - 100):
+            self.assertEqual(self.run_worker(mirror=True)["phase"], "stopped")
+            self.assertEqual(self.mirror_all()["phase"], "done")
 
     def test_without_sync_nothing_is_replaced(self):
         stats = self.run_worker(sync=False)
