@@ -213,14 +213,14 @@ if you move the folder.
 .venv/bin/python app_qt.py
 ```
 
-### 4. Optional: add it to Applications
+### 4. Optional: put it on the Desktop
 
 ```bash
 .venv/bin/python make_launcher.py
 ```
 
-This builds `Music Library Backup.app`, with its icon and version, and installs it
-in `/Applications`, or in `~/Applications` if `/Applications` isn't writable. Use
+This builds `Music Library Backup.app`, with its icon and version, and puts it on
+the Desktop. Use
 `--no-install` to build it only into `build/`. If you had the old
 `Copy Missing Files.app`, you can delete it.
 

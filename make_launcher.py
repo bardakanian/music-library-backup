@@ -1,10 +1,10 @@
-"""Build "Music Library Backup.app" and install it in the Applications folder.
+"""Build "Music Library Backup.app" and put it on the Desktop.
 
 The bundle is a small launcher: it runs app_qt.py from this project with
 the project's .venv, so code changes show up without rebuilding. Rebuild
 after bumping VERSION so Finder shows the new version.
 
-    .venv/bin/python make_launcher.py            # build and install
+    .venv/bin/python make_launcher.py            # build and put it on the Desktop
     .venv/bin/python make_launcher.py --no-install
 """
 
@@ -144,15 +144,12 @@ def is_our_bundle(bundle):
 
 
 def install(bundle):
-    """Copy the bundle into /Applications, or ~/Applications if that's not writable."""
-    for applications in (Path("/Applications"), Path.home() / "Applications"):
-        if applications == Path.home() / "Applications":
-            applications.mkdir(exist_ok=True)
-
-        if not os.access(applications, os.W_OK):
+    """Copy the bundle onto the Desktop, the one place the launcher lives."""
+    for desktop in (Path.home() / "Desktop",):
+        if not os.access(desktop, os.W_OK):
             continue
 
-        target = applications / bundle.name
+        target = desktop / bundle.name
 
         if target.exists():
             if not is_our_bundle(target):
@@ -178,7 +175,7 @@ def install(bundle):
 
         return target
 
-    sys.exit("No writable Applications folder found.")
+    sys.exit("The Desktop folder isn't writable.")
 
 
 def main():
@@ -186,7 +183,7 @@ def main():
     parser.add_argument(
         "--no-install",
         action="store_true",
-        help="only build into build/, don't copy into Applications",
+        help="only build into build/, don't copy onto the Desktop",
     )
     args = parser.parse_args()
 
