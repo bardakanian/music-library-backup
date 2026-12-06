@@ -2,6 +2,10 @@ Bump `VERSION` in `app_qt.py` and add an entry here with every change.
 
 # Changelog
 
+## 2.6.0 — 2026-12-06
+
+- Everything the log panel shows, the main status changes (checking, saving the library backup, cancelling, the final result) and folder errors are also written, with the time and version, to `~/Library/Logs/Music Library Backup.log` (on Windows, a `Logs` folder next to the settings). The file is kept under 5 MB: the previous one becomes `Music Library Backup.old.log`. It is written off the window's thread and skipped if it can't be written.
+
 ## 2.5.3 — 2026-12-03
 
 - Fix: songs and folders with accented names (such as `Sì`) could fail to be deleted from exFAT drives with "No such file or directory". macOS only deletes them by the exact Unicode form they were saved in, which isn't always the form it lists.

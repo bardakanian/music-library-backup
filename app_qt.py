@@ -51,6 +51,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import activity_log
 import copy_core
 from copy_core import format_size
 
@@ -58,7 +59,7 @@ from copy_core import format_size
 APP_NAME = "Music Library Backup"
 
 # Bump with every change and add a matching entry to CHANGELOG.md.
-VERSION = "2.5.3"
+VERSION = "2.6.0"
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -68,6 +69,14 @@ settings_base = copy_core.settings_base
 CONFIG_DIR = settings_base() / APP_NAME
 
 CONFIG_FILE = CONFIG_DIR / "settings.json"
+
+# Everything the log panel and status line show, with the time and version.
+if sys.platform == "darwin":
+    ACTIVITY_LOG_FILE = Path.home() / "Library" / "Logs" / f"{APP_NAME}.log"
+else:
+    ACTIVITY_LOG_FILE = CONFIG_DIR / "Logs" / f"{APP_NAME}.log"
+
+ACTIVITY_LOG = activity_log.open_log(str(ACTIVITY_LOG_FILE), VERSION)
 
 # The two things the app does. Backup runs on a Mac; import runs on the PC
 # that receives the stick.
@@ -2126,6 +2135,9 @@ class MainWindow(QMainWindow):
     def append_log(self, entries):
         self.log_entries.extend(entries)
 
+        if entries:
+            ACTIVITY_LOG.write("\n".join(self.format_entry(entry) for entry in entries))
+
         if len(self.log_entries) > MAX_LOG_ENTRIES:
             del self.log_entries[: len(self.log_entries) - MAX_LOG_ENTRIES]
 
@@ -2179,6 +2191,12 @@ class MainWindow(QMainWindow):
         self.existing_tile.set_value(stats["existing"])
         self.skipped_tile.set_value(stats["skipped"])
         self.failed_tile.set_value(stats["failed"])
+
+    def set_status(self, text):
+        """Show text as the status title and, when it changes, copy it to the activity log."""
+        if text != self.status_title.text():
+            ACTIVITY_LOG.write(text)
+        self.status_title.setText(text)
 
     def show_idle(self):
         self.status_title.setText("Ready")
@@ -2235,6 +2253,7 @@ class MainWindow(QMainWindow):
                 self.destination_field.text(),
             )
         except copy_core.FolderError as error:
+            ACTIVITY_LOG.write(error.title + ": " + error.message)
             QMessageBox.critical(self, error.title, error.message)
             return
 
@@ -2298,7 +2317,7 @@ class MainWindow(QMainWindow):
         if self.worker is not None:
             self.worker.cancel()
             self.cancel_button.setEnabled(False)
-            self.status_title.setText("Cancelling…")
+            self.set_status("Cancelling…")
 
     @Slot(dict)
     def update_progress(self, stats):
@@ -2306,11 +2325,11 @@ class MainWindow(QMainWindow):
         self.show_progress(stats)
 
         if self.worker is not None and self.worker.cancel_requested:
-            self.status_title.setText("Cancelling…")
+            self.set_status("Cancelling…")
 
     def show_progress(self, stats):
         if stats["phase"] == "scanning":
-            self.status_title.setText("Checking what's missing…")
+            self.set_status("Checking what's missing…")
             self.percent_label.setText("")
             self.progress_bar.setRange(0, 0)
             self.detail_label.setText(f"{stats['scanned']:,} items checked")
@@ -2318,7 +2337,7 @@ class MainWindow(QMainWindow):
             return
 
         if stats["phase"] == "library":
-            self.status_title.setText("Saving library backup…")
+            self.set_status("Saving library backup…")
             self.percent_label.setText("")
             self.progress_bar.setRange(0, 0)
             self.detail_label.setText(stats["current"])
